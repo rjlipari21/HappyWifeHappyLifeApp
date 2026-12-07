@@ -17,12 +17,16 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Save
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ElevatedCard
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -42,6 +46,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.example.happywifehappylifeapp.data.model.ConnectorSettings
 import com.example.happywifehappylifeapp.data.model.LoveLanguage
@@ -53,7 +58,9 @@ import com.example.happywifehappylifeapp.data.model.SpouseProfile
 fun ProfileScreen(
     profile: SpouseProfile,
     settings: ConnectorSettings,
+    isBusy: Boolean,
     onSave: (SpouseProfile, ConnectorSettings) -> Unit,
+    onTestGeminiKey: (String) -> Unit,
     onLoadSampleDemo: () -> Unit
 ) {
     var fullName by remember { mutableStateOf(profile.fullName) }
@@ -71,11 +78,13 @@ fun ProfileScreen(
     var linkedinUrl by remember { mutableStateOf(profile.linkedinProfileUrl) }
     var googlePhotosKeyword by remember { mutableStateOf(profile.googlePhotosAlbumKeyword) }
 
+    var geminiApiKey by remember { mutableStateOf(settings.geminiApiKey) }
+    var showGeminiKey by remember { mutableStateOf(false) }
+
     var showAdvancedTokens by remember { mutableStateOf(false) }
     var facebookToken by remember { mutableStateOf(settings.facebookAccessToken) }
     var linkedinToken by remember { mutableStateOf(settings.linkedinAccessToken) }
     var googlePhotosToken by remember { mutableStateOf(settings.googlePhotosAccessToken) }
-    var geminiApiKey by remember { mutableStateOf(settings.geminiApiKey) }
 
     LaunchedEffect(profile, settings) {
         fullName = profile.fullName
@@ -139,11 +148,11 @@ fun ProfileScreen(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Partner Profile",
+                        text = "Partner & AI Setup",
                         style = MaterialTheme.typography.headlineMedium
                     )
                     Text(
-                        text = "Personalize her details & connected social/photo profiles",
+                        text = "Configure her profile, AI Vision/Language model, and social links",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -151,6 +160,64 @@ fun ProfileScreen(
                 if (!profile.isConfigured) {
                     TextButton(onClick = onLoadSampleDemo) {
                         Text("Load Demo")
+                    }
+                }
+            }
+        }
+
+        // First-class AI Model Configuration Card
+        item {
+            ElevatedCard(shape = RoundedCornerShape(20.dp), modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.AutoAwesome,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                        Text("AI Vision & Message Model", style = MaterialTheme.typography.titleMedium)
+                    }
+
+                    Text(
+                        text = "On-Device ML Kit Vision & OCR run automatically. Add a free Google AI Studio Gemini API key below so Gemini 2.5 Flash visually inspects selected photos, deeply understands Facebook/LinkedIn posts, and writes natural custom drafts.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    OutlinedTextField(
+                        value = geminiApiKey,
+                        onValueChange = { geminiApiKey = it },
+                        label = { Text("Gemini API Key (Google AI Studio)") },
+                        placeholder = { Text("AIzaSy...") },
+                        visualTransformation = if (showGeminiKey) VisualTransformation.None else PasswordVisualTransformation(),
+                        trailingIcon = {
+                            IconButton(onClick = { showGeminiKey = !showGeminiKey }) {
+                                Icon(
+                                    imageVector = if (showGeminiKey) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                    contentDescription = "Toggle key visibility"
+                                )
+                            }
+                        },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilledTonalButton(
+                            onClick = {
+                                persist()
+                                onTestGeminiKey(geminiApiKey)
+                            },
+                            enabled = !isBusy && geminiApiKey.isNotBlank()
+                        ) {
+                            Text("Save & Test AI Key")
+                        }
                     }
                 }
             }
@@ -336,6 +403,9 @@ fun ProfileScreen(
                         onValueChange = { facebookUrl = it },
                         label = { Text("Facebook Profile URL or Handle") },
                         placeholder = { Text("https://www.facebook.com/elena.rivera") },
+                        supportingText = {
+                            Text("Opens in the In-App Facebook Reader (Memories tab) so you can sign in once without Facebook scraping blocks.")
+                        },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -354,9 +424,6 @@ fun ProfileScreen(
                         onValueChange = { googlePhotosKeyword = it },
                         label = { Text("Google Photos Name / Album Metadata Keywords") },
                         placeholder = { Text("e.g. Elena, Carmel, Anniversary") },
-                        supportingText = {
-                            Text("Used alongside her name & nicknames when matching Google Photos & EXIF metadata.")
-                        },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -367,13 +434,13 @@ fun ProfileScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "Optional API Tokens & AI Key",
+                            text = "Optional Developer OAuth Tokens",
                             style = MaterialTheme.typography.titleSmall
                         )
                         IconButton(onClick = { showAdvancedTokens = !showAdvancedTokens }) {
                             Icon(
                                 imageVector = if (showAdvancedTokens) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                                contentDescription = "Toggle API settings"
+                                contentDescription = "Toggle OAuth settings"
                             )
                         }
                     }
@@ -403,17 +470,6 @@ fun ProfileScreen(
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
                         )
-                        OutlinedTextField(
-                            value = geminiApiKey,
-                            onValueChange = { geminiApiKey = it },
-                            label = { Text("Gemini API Key (Optional AI Rewriting)") },
-                            supportingText = {
-                                Text("Leave blank to use the built-in offline contextual message engine.")
-                            },
-                            visualTransformation = PasswordVisualTransformation(),
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
-                        )
                     }
                 }
             }
@@ -427,7 +483,7 @@ fun ProfileScreen(
             ) {
                 Icon(Icons.Default.Save, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(8.dp))
-                Text("Save Profile & Sources")
+                Text("Save Profile & AI Settings")
             }
         }
     }

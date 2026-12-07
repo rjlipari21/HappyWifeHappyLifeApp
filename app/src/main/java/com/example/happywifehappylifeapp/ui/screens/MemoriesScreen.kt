@@ -21,9 +21,12 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.DocumentScanner
+import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.PushPin
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Work
@@ -74,9 +77,11 @@ fun MemoriesScreen(
     onPickGooglePhotos: () -> Unit,
     onScanDevicePhotos: () -> Unit,
     onSyncGooglePhotosCloud: () -> Unit,
-    onSyncFacebook: () -> Unit,
-    onSyncLinkedIn: () -> Unit,
+    onOpenFacebookReader: () -> Unit,
+    onOpenLinkedInReader: () -> Unit,
+    onPickSocialScreenshot: (InsightSource) -> Unit,
     onAddManualInsight: (title: String, summary: String, source: InsightSource, location: String?) -> Unit,
+    onReanalyzeInsight: (ContextInsight) -> Unit,
     onTogglePin: (String) -> Unit,
     onDeleteInsight: (String) -> Unit,
     onCraftFromSource: (InsightSource) -> Unit,
@@ -95,6 +100,12 @@ fun MemoriesScreen(
         list.sortedByDescending { if (it.isPinned) Long.MAX_VALUE else it.timestampMillis }
     }
 
+    val activeAiLabel = if (state.settings.geminiApiKey.isNotBlank()) {
+        "Gemini 2.5 Flash Multimodal Vision + ML Kit Active"
+    } else {
+        "On-Device ML Kit Vision Active (Add Gemini Key in Profile for full LLM Vision)"
+    }
+
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(16.dp),
@@ -102,11 +113,11 @@ fun MemoriesScreen(
     ) {
         item {
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text("Memories & Social Context", style = MaterialTheme.typography.headlineMedium)
+                Text("Memories & Social AI", style = MaterialTheme.typography.headlineMedium)
                 Text(
-                    text = "Analyze Google Photos metadata, Facebook posts, and LinkedIn milestones to personalize her texts.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    text = activeAiLabel,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary
                 )
             }
         }
@@ -117,7 +128,7 @@ fun MemoriesScreen(
             }
         }
 
-        // Google Photos & Metadata Matching Card
+        // Google Photos & AI Vision Card
         item {
             ElevatedCard(shape = RoundedCornerShape(20.dp), modifier = Modifier.fillMaxWidth()) {
                 Column(
@@ -134,14 +145,9 @@ fun MemoriesScreen(
                             tint = GooglePhotosCoral
                         )
                         Column {
-                            Text("Google Photos & EXIF Matcher", style = MaterialTheme.typography.titleMedium)
-                            val keywordPreview = state.profile.matchKeywords().take(3).joinToString(", ")
+                            Text("Google Photos + AI Vision", style = MaterialTheme.typography.titleMedium)
                             Text(
-                                text = if (keywordPreview.isNotBlank()) {
-                                    "Matching metadata keywords: $keywordPreview"
-                                } else {
-                                    "Add her name in Profile to auto-match albums & EXIF tags"
-                                },
+                                text = "Analyzes what's visually happening in the photo + EXIF date & GPS location",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -159,7 +165,7 @@ fun MemoriesScreen(
                         ) {
                             Icon(Icons.Default.PhotoLibrary, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("Google Photos")
+                            Text("Pick & Analyze")
                         }
                         FilledTonalButton(
                             onClick = onScanDevicePhotos,
@@ -168,7 +174,7 @@ fun MemoriesScreen(
                         ) {
                             Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("Scan Device")
+                            Text("Scan Name")
                         }
                     }
 
@@ -187,7 +193,7 @@ fun MemoriesScreen(
             }
         }
 
-        // Facebook & LinkedIn Connectors Row
+        // Facebook & LinkedIn Authenticated Reader + Screenshot AI Row
         item {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -196,9 +202,10 @@ fun MemoriesScreen(
                 SocialConnectorCard(
                     title = "Facebook",
                     accentColor = FacebookBlue,
-                    subtitle = if (state.profile.facebookProfileUrl.isNotBlank()) "Profile linked" else "URL or Share",
+                    subtitle = "In-app login avoids Facebook scraping blocks",
                     isBusy = isBusy,
-                    onSync = onSyncFacebook,
+                    onOpenBrowserReader = onOpenFacebookReader,
+                    onScanScreenshot = { onPickSocialScreenshot(InsightSource.FACEBOOK) },
                     onQuickImport = {
                         importInitialSource = InsightSource.FACEBOOK
                         showImportDialog = true
@@ -209,9 +216,10 @@ fun MemoriesScreen(
                 SocialConnectorCard(
                     title = "LinkedIn",
                     accentColor = LinkedInBlue,
-                    subtitle = if (state.profile.linkedinProfileUrl.isNotBlank()) "Profile linked" else "URL or Share",
+                    subtitle = "In-app reader & AI milestone extractor",
                     isBusy = isBusy,
-                    onSync = onSyncLinkedIn,
+                    onOpenBrowserReader = onOpenLinkedInReader,
+                    onScanScreenshot = { onPickSocialScreenshot(InsightSource.LINKEDIN) },
                     onQuickImport = {
                         importInitialSource = InsightSource.LINKEDIN
                         showImportDialog = true
@@ -241,7 +249,7 @@ fun MemoriesScreen(
                         tint = MaterialTheme.colorScheme.secondary
                     )
                     Text(
-                        text = "Tip: Tap Share inside the Facebook, LinkedIn, or Google Photos app and choose 'Happy Wife, Happy Life' to import posts or photos instantly.",
+                        text = "Tip: Use 'Open & AI-Read' to log into Facebook once inside the app and capture her posts without block errors, or upload a post screenshot for AI OCR!",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurface
                     )
@@ -305,7 +313,7 @@ fun MemoriesScreen(
                     ) {
                         Text("No memories in this view yet", style = MaterialTheme.typography.titleMedium)
                         Text(
-                            text = "Pick photos from Google Photos, scan device albums for her name, or import a Facebook / LinkedIn highlight.",
+                            text = "Pick photos from Google Photos for AI Vision analysis, or use 'Open & AI-Read' on Facebook/LinkedIn.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -319,6 +327,8 @@ fun MemoriesScreen(
             items(filteredInsights, key = { it.id }) { insight ->
                 MemoryCard(
                     insight = insight,
+                    isBusy = isBusy,
+                    onReanalyze = { onReanalyzeInsight(insight) },
                     onTogglePin = { onTogglePin(insight.id) },
                     onDelete = { onDeleteInsight(insight.id) },
                     onCraftNow = { onCraftFromSource(insight.source) }
@@ -345,7 +355,8 @@ private fun SocialConnectorCard(
     accentColor: Color,
     subtitle: String,
     isBusy: Boolean,
-    onSync: () -> Unit,
+    onOpenBrowserReader: () -> Unit,
+    onScanScreenshot: () -> Unit,
     onQuickImport: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -359,7 +370,7 @@ private fun SocialConnectorCard(
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 Icon(
-                    imageVector = if (title == "LinkedIn") Icons.Default.Work else Icons.Default.CloudSync,
+                    imageVector = if (title == "LinkedIn") Icons.Default.Work else Icons.Default.Language,
                     contentDescription = null,
                     tint = accentColor,
                     modifier = Modifier.size(20.dp)
@@ -371,18 +382,28 @@ private fun SocialConnectorCard(
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
-            FilledTonalButton(
-                onClick = onSync,
+            Button(
+                onClick = onOpenBrowserReader,
                 enabled = !isBusy,
                 modifier = Modifier.fillMaxWidth(),
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
             ) {
-                Text("Read Profile")
+                Text("Open & AI-Read")
+            }
+            FilledTonalButton(
+                onClick = onScanScreenshot,
+                enabled = !isBusy,
+                modifier = Modifier.fillMaxWidth(),
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+            ) {
+                Icon(Icons.Default.DocumentScanner, contentDescription = null, modifier = Modifier.size(15.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("Screenshot AI")
             }
             OutlinedButton(
                 onClick = onQuickImport,
                 modifier = Modifier.fillMaxWidth(),
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
             ) {
                 Text("Paste Post")
             }
@@ -394,6 +415,8 @@ private fun SocialConnectorCard(
 @Composable
 private fun MemoryCard(
     insight: ContextInsight,
+    isBusy: Boolean,
+    onReanalyze: () -> Unit,
     onTogglePin: () -> Unit,
     onDelete: () -> Unit,
     onCraftNow: () -> Unit
@@ -415,25 +438,43 @@ private fun MemoryCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Surface(
-                    shape = RoundedCornerShape(8.dp),
-                    color = sourceColor.copy(alpha = 0.14f)
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = insight.source.displayName,
-                        color = sourceColor,
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                    )
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = sourceColor.copy(alpha = 0.14f)
+                    ) {
+                        Text(
+                            text = insight.source.displayName,
+                            color = sourceColor,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
+                    if (!insight.aiAnalyzedBy.isNullOrBlank()) {
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer
+                        ) {
+                            Text(
+                                text = insight.aiAnalyzedBy,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                style = MaterialTheme.typography.labelMedium,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
                 }
 
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (insight.dateLabel.isNotBlank()) {
-                        Text(
-                            text = insight.dateLabel,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                    IconButton(onClick = onReanalyze, enabled = !isBusy, modifier = Modifier.size(32.dp)) {
+                        Icon(
+                            imageVector = Icons.Default.Refresh,
+                            contentDescription = "Re-analyze with AI",
+                            modifier = Modifier.size(18.dp)
                         )
                     }
                     IconButton(onClick = onTogglePin, modifier = Modifier.size(32.dp)) {
@@ -461,7 +502,7 @@ private fun MemoryCard(
                     contentScale = ContentScale.Crop,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(170.dp)
+                        .height(180.dp)
                         .clip(RoundedCornerShape(12.dp))
                 )
             }
@@ -478,7 +519,23 @@ private fun MemoryCard(
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
 
-            if (!insight.locationLabel.isNullOrBlank() || insight.matchedKeywords.isNotEmpty()) {
+            if (!insight.aiContextSummary.isNullOrBlank() && insight.aiContextSummary != insight.summary) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "AI Understanding: ${insight.aiContextSummary}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.padding(10.dp)
+                    )
+                }
+            }
+
+            val displayTags = (insight.detectedLabels + insight.matchedKeywords).distinct().take(5)
+            if (!insight.locationLabel.isNullOrBlank() || displayTags.isNotEmpty()) {
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
@@ -492,10 +549,10 @@ private fun MemoryCard(
                             label = { Text(insight.locationLabel) }
                         )
                     }
-                    insight.matchedKeywords.take(3).forEach { key ->
+                    displayTags.forEach { tag ->
                         AssistChip(
                             onClick = {},
-                            label = { Text("#$key") }
+                            label = { Text(tag) }
                         )
                     }
                 }
@@ -507,14 +564,17 @@ private fun MemoryCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = if (insight.usedCount == 0) "Fresh memory" else "Used ${insight.usedCount}x",
+                    text = listOfNotNull(
+                        insight.dateLabel.takeIf { it.isNotBlank() },
+                        if (insight.usedCount == 0) "Fresh" else "Used ${insight.usedCount}x"
+                    ).joinToString(" · "),
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 TextButton(onClick = onCraftNow) {
                     Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text("Craft Message")
+                    Text("Draft from This")
                 }
             }
         }
@@ -535,7 +595,7 @@ private fun QuickImportInsightDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Import Context Highlight") },
+        title = { Text("AI Analyze Post or Highlight") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 FlowRow(
@@ -554,16 +614,7 @@ private fun QuickImportInsightDialog(
                 OutlinedTextField(
                     value = title,
                     onValueChange = { title = it },
-                    label = { Text("Short Title (Optional)") },
-                    placeholder = {
-                        Text(
-                            when (source) {
-                                InsightSource.LINKEDIN -> "e.g. Big Client Presentation"
-                                InsightSource.FACEBOOK -> "e.g. Weekend Farmers Market"
-                                else -> "e.g. Favorite Coffee Spot"
-                            }
-                        )
-                    },
+                    label = { Text("Short Title (Optional — AI will generate if blank)") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -571,8 +622,8 @@ private fun QuickImportInsightDialog(
                 OutlinedTextField(
                     value = summary,
                     onValueChange = { summary = it },
-                    label = { Text("Post text or context") },
-                    placeholder = { Text("Paste her Facebook/LinkedIn post or note...") },
+                    label = { Text("Paste post text or memory") },
+                    placeholder = { Text("AI will analyze her mood, topic & best messaging angle...") },
                     minLines = 3,
                     maxLines = 5,
                     modifier = Modifier.fillMaxWidth()
@@ -593,7 +644,7 @@ private fun QuickImportInsightDialog(
                 onClick = { onSave(title, summary, source, location) },
                 enabled = summary.isNotBlank()
             ) {
-                Text("Save Context")
+                Text("AI Analyze & Save")
             }
         },
         dismissButton = {

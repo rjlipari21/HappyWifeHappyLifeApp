@@ -34,7 +34,8 @@ class ScheduledMessageWorker(
             preferredSource = schedule.preferredSource,
             previousMessages = state.messages,
             scheduleId = schedule.id,
-            geminiApiKey = state.settings.geminiApiKey
+            geminiApiKey = state.settings.geminiApiKey,
+            appContext = applicationContext
         )
 
         var finalMessage = generated

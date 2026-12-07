@@ -104,7 +104,10 @@ data class ContextInsight(
     val photoUri: String? = null,
     val timestampMillis: Long = System.currentTimeMillis(),
     val isPinned: Boolean = false,
-    val usedCount: Int = 0
+    val usedCount: Int = 0,
+    val aiContextSummary: String? = null,
+    val detectedLabels: List<String> = emptyList(),
+    val aiAnalyzedBy: String? = null
 )
 
 @Serializable
@@ -136,7 +139,9 @@ data class GeneratedMessage(
     val tone: MessageTone = MessageTone.ROMANTIC,
     val status: MessageStatus = MessageStatus.DRAFT,
     val createdAtMillis: Long = System.currentTimeMillis(),
-    val sentAtMillis: Long? = null
+    val sentAtMillis: Long? = null,
+    val aiInsightUsed: String? = null,
+    val generatedBy: String = "On-Device Context Engine"
 )
 
 @Serializable

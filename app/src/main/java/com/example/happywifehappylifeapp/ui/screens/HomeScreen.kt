@@ -456,6 +456,12 @@ private fun ActiveDraftCard(
                         color = MaterialTheme.colorScheme.primary
                     )
                     Text(
+                        text = "Drafted by: ${draft.generatedBy}",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.secondary
+                    )
+                    Text(
                         text = "Inspired by: ${draft.contextReason}",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -463,6 +469,21 @@ private fun ActiveDraftCard(
                 }
                 IconButton(onClick = onRegenerate) {
                     Icon(Icons.Default.Refresh, contentDescription = "Regenerate message")
+                }
+            }
+
+            if (!draft.aiInsightUsed.isNullOrBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.7f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = draft.aiInsightUsed,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(10.dp)
+                    )
                 }
             }
 

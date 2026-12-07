@@ -1,8 +1,11 @@
 package com.example.happywifehappylifeapp.data.connectors
 
+import android.content.Context
+import android.net.Uri
 import com.example.happywifehappylifeapp.data.model.ContextInsight
 import com.example.happywifehappylifeapp.data.model.InsightSource
 import com.example.happywifehappylifeapp.data.model.SpouseProfile
+import com.example.happywifehappylifeapp.domain.AiContextAnalyzer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -17,105 +20,175 @@ import java.util.Locale
 
 data class SocialSyncResult(
     val insights: List<ContextInsight>,
-    val statusMessage: String
+    val statusMessage: String,
+    /**
+     * True when Facebook/LinkedIn blocked unauthenticated background scraping with a login wall,
+     * signaling the UI to open the In-App Authenticated Social Reader (WebView) instead of showing an error.
+     */
+    val openInteractiveWebReader: Boolean = false,
+    val resolvedUrl: String? = null
 )
 
 object SocialContextAnalyzer {
 
     private val json = Json { ignoreUnknownKeys = true }
 
-    /**
-     * Reads Facebook context via Graph API (when an OAuth token is provided) or parses
-     * public OpenGraph metadata from the configured Facebook profile URL.
-     */
-    suspend fun syncFacebook(
-        profile: SpouseProfile,
-        accessToken: String
-    ): SocialSyncResult = withContext(Dispatchers.IO) {
-        val token = accessToken.trim()
-        if (token.isNotEmpty()) {
-            return@withContext fetchFacebookGraphPosts(token, profile)
-        }
+    fun resolveFacebookUrl(profile: SpouseProfile): String {
+        return normalizeUrl(profile.facebookProfileUrl, "https://m.facebook.com/")
+            ?.replace("://www.facebook.com/", "://m.facebook.com/")
+            ?: "https://m.facebook.com/"
+    }
 
-        val url = normalizeUrl(profile.facebookProfileUrl, "https://www.facebook.com/")
-            ?: return@withContext SocialSyncResult(
-                insights = emptyList(),
-                statusMessage = "Add a Facebook profile URL in Profile (or share a Facebook post directly into this app)."
-            )
-
-        return@withContext fetchOpenGraphMetadata(
-            urlString = url,
-            source = InsightSource.FACEBOOK,
-            profile = profile
-        )
+    fun resolveLinkedInUrl(profile: SpouseProfile): String {
+        return normalizeUrl(profile.linkedinProfileUrl, "https://www.linkedin.com/in/")
+            ?: "https://www.linkedin.com/"
     }
 
     /**
-     * Reads LinkedIn context via LinkedIn API (when an OAuth token is provided) or parses
-     * public OpenGraph metadata from the configured LinkedIn profile URL.
+     * Attempts Graph API (if token provided) or public link-preview metadata, and if Facebook
+     * requires login (which blocks raw background HTTP scraping), automatically hands off to the
+     * In-App Authenticated Browser Reader so the user never hits a "blocked" dead end.
      */
+    suspend fun syncFacebook(
+        profile: SpouseProfile,
+        accessToken: String,
+        geminiApiKey: String = ""
+    ): SocialSyncResult = withContext(Dispatchers.IO) {
+        val token = accessToken.trim()
+        if (token.isNotEmpty()) {
+            return@withContext fetchFacebookGraphPosts(token, profile, geminiApiKey)
+        }
+
+        val mobileUrl = resolveFacebookUrl(profile)
+        if (profile.facebookProfileUrl.isBlank()) {
+            return@withContext SocialSyncResult(
+                insights = emptyList(),
+                statusMessage = "Opening Facebook Reader — sign in once and tap 'AI Read Visible Page' on her profile or post.",
+                openInteractiveWebReader = true,
+                resolvedUrl = mobileUrl
+            )
+        }
+
+        val publicUrl = normalizeUrl(profile.facebookProfileUrl, "https://www.facebook.com/") ?: mobileUrl
+        return@withContext fetchPublicPreviewOrFallbackToReader(
+            publicUrl = publicUrl,
+            readerUrl = mobileUrl,
+            source = InsightSource.FACEBOOK,
+            profile = profile,
+            geminiApiKey = geminiApiKey
+        )
+    }
+
     suspend fun syncLinkedIn(
         profile: SpouseProfile,
-        accessToken: String
+        accessToken: String,
+        geminiApiKey: String = ""
     ): SocialSyncResult = withContext(Dispatchers.IO) {
         val token = accessToken.trim()
         if (token.isNotEmpty()) {
             return@withContext fetchLinkedInApiProfile(token, profile)
         }
 
-        val url = normalizeUrl(profile.linkedinProfileUrl, "https://www.linkedin.com/in/")
-            ?: return@withContext SocialSyncResult(
+        val readerUrl = resolveLinkedInUrl(profile)
+        if (profile.linkedinProfileUrl.isBlank()) {
+            return@withContext SocialSyncResult(
                 insights = emptyList(),
-                statusMessage = "Add a LinkedIn profile URL in Profile (or share a LinkedIn post directly into this app)."
+                statusMessage = "Opening LinkedIn Reader — navigate to her profile/post and tap 'AI Read Visible Page'.",
+                openInteractiveWebReader = true,
+                resolvedUrl = readerUrl
             )
+        }
 
-        return@withContext fetchOpenGraphMetadata(
-            urlString = url,
+        return@withContext fetchPublicPreviewOrFallbackToReader(
+            publicUrl = readerUrl,
+            readerUrl = readerUrl,
             source = InsightSource.LINKEDIN,
-            profile = profile
+            profile = profile,
+            geminiApiKey = geminiApiKey
         )
     }
 
     /**
-     * Analyzes pasted or Android Share-Sheet text/links from Facebook or LinkedIn and extracts
-     * structured relationship context, topic tags, and spouse keyword matches.
+     * Runs AI post comprehension on text captured from the in-app Facebook/LinkedIn WebView reader,
+     * Android Share Sheet, or pasted post dialog.
      */
-    fun analyzeSharedPost(
+    suspend fun analyzeSharedOrCapturedPost(
         rawText: String,
         explicitSource: InsightSource? = null,
-        profile: SpouseProfile
+        profile: SpouseProfile,
+        geminiApiKey: String = ""
     ): ContextInsight {
         val cleaned = rawText.trim()
         val detectedSource = explicitSource ?: when {
             cleaned.contains("linkedin.com", ignoreCase = true) ||
-                listOf("promoted", "new role", "work anniversary", "launch", "team", "keynote", "conference")
+                listOf("promoted", "new role", "work anniversary", "launch", "keynote")
                     .any { cleaned.contains(it, ignoreCase = true) } -> InsightSource.LINKEDIN
             cleaned.contains("facebook.com", ignoreCase = true) ||
                 cleaned.contains("fb.watch", ignoreCase = true) -> InsightSource.FACEBOOK
             else -> InsightSource.MANUAL_NOTE
         }
 
-        val topicTitle = detectTopicTitle(cleaned, detectedSource)
-        val keywords = buildList {
-            addAll(profile.matchKeywords().filter { cleaned.lowercase().contains(it) })
-            add(detectedSource.displayName.lowercase())
-            extractTopicKeywords(cleaned).forEach { add(it) }
-        }.distinct().take(5)
+        val ai = AiContextAnalyzer.analyzeSocialPost(
+            rawText = cleaned,
+            source = detectedSource,
+            profile = profile,
+            geminiApiKey = geminiApiKey
+        )
 
         val dateLabel = SimpleDateFormat("MMM d, yyyy", Locale.getDefault()).format(Date())
+        val keywords = (profile.matchKeywords().filter { cleaned.lowercase().contains(it) } + ai.tags)
+            .distinct()
+            .take(5)
 
         return ContextInsight(
             source = detectedSource,
-            title = topicTitle,
-            summary = cleaned.take(360),
+            title = ai.title,
+            summary = ai.summary,
             dateLabel = dateLabel,
-            matchedKeywords = keywords
+            matchedKeywords = keywords,
+            aiContextSummary = ai.aiContextSummary,
+            detectedLabels = ai.tags,
+            aiAnalyzedBy = ai.analyzedBy
         )
     }
 
-    private fun fetchFacebookGraphPosts(token: String, profile: SpouseProfile): SocialSyncResult {
+    /**
+     * Analyzes a screenshot of a Facebook or LinkedIn post using OCR + Multimodal AI Vision.
+     */
+    suspend fun analyzeSocialScreenshotUri(
+        context: Context,
+        uri: Uri,
+        source: InsightSource,
+        profile: SpouseProfile,
+        geminiApiKey: String
+    ): ContextInsight {
+        val ai = AiContextAnalyzer.analyzeSocialScreenshot(
+            context = context,
+            screenshotUriString = uri.toString(),
+            source = source,
+            profile = profile,
+            geminiApiKey = geminiApiKey
+        )
+        val dateLabel = SimpleDateFormat("MMM d, yyyy", Locale.getDefault()).format(Date())
+        return ContextInsight(
+            source = source,
+            title = ai.title,
+            summary = ai.summary,
+            dateLabel = dateLabel,
+            matchedKeywords = ai.tags,
+            aiContextSummary = ai.aiContextSummary,
+            detectedLabels = ai.tags,
+            aiAnalyzedBy = ai.analyzedBy
+        )
+    }
+
+    private suspend fun fetchFacebookGraphPosts(
+        token: String,
+        profile: SpouseProfile,
+        geminiApiKey: String
+    ): SocialSyncResult {
         return try {
-            val endpoint = "https://graph.facebook.com/v19.0/me/posts?fields=message,story,created_time&limit=10&access_token=$token"
+            val endpoint = "https://graph.facebook.com/v19.0/me/posts?fields=message,story,created_time&limit=8&access_token=$token"
             val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 connectTimeout = 10_000
@@ -128,37 +201,56 @@ object SocialContextAnalyzer {
 
             if (code !in 200..299) {
                 return SocialSyncResult(
-                    emptyList(),
-                    "Facebook Graph API returned HTTP $code. Verify token permissions or use Quick Import / Share from Facebook."
+                    insights = emptyList(),
+                    statusMessage = "Graph token returned HTTP $code — opening in-app Facebook Reader instead.",
+                    openInteractiveWebReader = true,
+                    resolvedUrl = resolveFacebookUrl(profile)
                 )
             }
 
             val data = json.parseToJsonElement(body).jsonObject["data"]?.jsonArray.orEmpty()
-            val insights = data.mapNotNull { el ->
+            val insights = mutableListOf<ContextInsight>()
+            for ((idx, el) in data.withIndex()) {
                 val obj = el.jsonObject
                 val message = obj["message"]?.jsonPrimitive?.content
                     ?: obj["story"]?.jsonPrimitive?.content
-                    ?: return@mapNotNull null
+                    ?: continue
                 val created = obj["created_time"]?.jsonPrimitive?.content?.take(10).orEmpty()
-                ContextInsight(
+                val ai = AiContextAnalyzer.analyzeSocialPost(
+                    rawText = message,
                     source = InsightSource.FACEBOOK,
-                    title = detectTopicTitle(message, InsightSource.FACEBOOK),
-                    summary = message.take(320),
+                    profile = profile,
+                    geminiApiKey = if (idx < 3) geminiApiKey else ""
+                )
+                insights += ContextInsight(
+                    source = InsightSource.FACEBOOK,
+                    title = ai.title,
+                    summary = ai.summary,
                     dateLabel = created.ifBlank { "Recent Facebook post" },
-                    matchedKeywords = (profile.matchKeywords().filter { message.lowercase().contains(it) } + "facebook").distinct()
+                    matchedKeywords = ai.tags,
+                    aiContextSummary = ai.aiContextSummary,
+                    detectedLabels = ai.tags,
+                    aiAnalyzedBy = ai.analyzedBy
                 )
             }
 
             SocialSyncResult(
                 insights = insights,
                 statusMessage = if (insights.isNotEmpty()) {
-                    "Synced ${insights.size} Facebook updates via Graph API."
+                    "Synced & AI-analyzed ${insights.size} Facebook posts!"
                 } else {
-                    "Connected to Facebook Graph API, but no recent text posts were returned."
-                }
+                    "Connected to Graph API, no text posts returned. Opening Facebook Reader..."
+                },
+                openInteractiveWebReader = insights.isEmpty(),
+                resolvedUrl = resolveFacebookUrl(profile)
             )
-        } catch (e: Exception) {
-            SocialSyncResult(emptyList(), "Facebook sync failed: ${e.localizedMessage ?: "network error"}")
+        } catch (_: Exception) {
+            SocialSyncResult(
+                insights = emptyList(),
+                statusMessage = "Opening in-app Facebook Reader so you can view & AI-capture her posts directly.",
+                openInteractiveWebReader = true,
+                resolvedUrl = resolveFacebookUrl(profile)
+            )
         }
     }
 
@@ -178,7 +270,9 @@ object SocialContextAnalyzer {
             if (code !in 200..299) {
                 return SocialSyncResult(
                     emptyList(),
-                    "LinkedIn API returned HTTP $code. Verify token or share a LinkedIn post directly into the app."
+                    "Opening LinkedIn Reader to capture posts directly.",
+                    openInteractiveWebReader = true,
+                    resolvedUrl = resolveLinkedInUrl(profile)
                 )
             }
 
@@ -187,83 +281,102 @@ object SocialContextAnalyzer {
             val insight = ContextInsight(
                 source = InsightSource.LINKEDIN,
                 title = "LinkedIn Profile Connected",
-                summary = "Connected LinkedIn account for $name. Share or paste work milestones to craft proud & supportive texts.",
+                summary = "Connected LinkedIn account for $name.",
                 dateLabel = SimpleDateFormat("MMM d, yyyy", Locale.getDefault()).format(Date()),
-                matchedKeywords = listOf(name.lowercase(), "linkedin")
+                matchedKeywords = listOf(name.lowercase(), "linkedin"),
+                aiContextSummary = "LinkedIn connected for $name — celebrate her career milestones.",
+                aiAnalyzedBy = "LinkedIn API"
             )
             SocialSyncResult(listOf(insight), "Synced LinkedIn profile via API.")
-        } catch (e: Exception) {
-            SocialSyncResult(emptyList(), "LinkedIn sync failed: ${e.localizedMessage ?: "network error"}")
+        } catch (_: Exception) {
+            SocialSyncResult(
+                emptyList(),
+                "Opening LinkedIn Reader so you can view & AI-capture her updates directly.",
+                openInteractiveWebReader = true,
+                resolvedUrl = resolveLinkedInUrl(profile)
+            )
         }
     }
 
-    private fun fetchOpenGraphMetadata(
-        urlString: String,
+    private suspend fun fetchPublicPreviewOrFallbackToReader(
+        publicUrl: String,
+        readerUrl: String,
         source: InsightSource,
-        profile: SpouseProfile
+        profile: SpouseProfile,
+        geminiApiKey: String
     ): SocialSyncResult {
-        return try {
-            val conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                instanceFollowRedirects = true
-                setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36")
-                connectTimeout = 8_000
-                readTimeout = 10_000
+        // Try link-preview user agent first (how messaging apps read public OpenGraph previews)
+        val userAgents = listOf(
+            "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
+            "Twitterbot/1.0"
+        )
+
+        for (ua in userAgents) {
+            try {
+                val conn = (URL(publicUrl).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    instanceFollowRedirects = true
+                    setRequestProperty("User-Agent", ua)
+                    setRequestProperty("Accept-Language", "en-US,en;q=0.9")
+                    connectTimeout = 7_000
+                    readTimeout = 8_000
+                }
+                val code = conn.responseCode
+                val html = if (code in 200..299) {
+                    conn.inputStream.bufferedReader().use { it.readText() }.take(100_000)
+                } else {
+                    ""
+                }
+                conn.disconnect()
+
+                if (html.isNotBlank()) {
+                    val ogTitle = extractMetaContent(html, "og:title")
+                    val ogDesc = extractMetaContent(html, "og:description")
+                        ?: extractMetaContent(html, "description")
+
+                    val combined = "${ogTitle.orEmpty()} ${ogDesc.orEmpty()}".trim()
+                    val isLoginWall = combined.isBlank() ||
+                        listOf(
+                            "log in", "log into facebook", "sign in", "join linkedin",
+                            "security verification", "facebook helps you connect", "create an account"
+                        ).any { combined.contains(it, ignoreCase = true) }
+
+                    if (!isLoginWall && !ogDesc.isNullOrBlank() && ogDesc.length > 25) {
+                        val decoded = "${decodeHtml(ogTitle.orEmpty())}: ${decodeHtml(ogDesc)}"
+                        val ai = AiContextAnalyzer.analyzeSocialPost(
+                            rawText = decoded,
+                            source = source,
+                            profile = profile,
+                            geminiApiKey = geminiApiKey
+                        )
+                        val insight = ContextInsight(
+                            source = source,
+                            title = ai.title,
+                            summary = ai.summary,
+                            dateLabel = SimpleDateFormat("MMM d, yyyy", Locale.getDefault()).format(Date()),
+                            matchedKeywords = ai.tags,
+                            aiContextSummary = ai.aiContextSummary,
+                            detectedLabels = ai.tags,
+                            aiAnalyzedBy = ai.analyzedBy
+                        )
+                        return SocialSyncResult(
+                            insights = listOf(insight),
+                            statusMessage = "AI-analyzed public ${source.displayName} preview! Tap 'Browser Reader' anytime to read private posts."
+                        )
+                    }
+                }
+            } catch (_: Exception) {
+                // Fall through to authenticated in-app WebView reader
             }
-            val code = conn.responseCode
-            val html = if (code in 200..299) {
-                conn.inputStream.bufferedReader().use { it.readText() }.take(120_000)
-            } else {
-                ""
-            }
-            conn.disconnect()
-
-            if (html.isBlank()) {
-                return SocialSyncResult(
-                    emptyList(),
-                    "${source.displayName} requires login to read private posts (HTTP $code). Tip: Tap 'Quick Import' below or use Android Share from the ${source.displayName} app!"
-                )
-            }
-
-            val ogTitle = extractMetaContent(html, "og:title")
-                ?: Regex("<title>(.*?)</title>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-                    .find(html)?.groupValues?.getOrNull(1)?.trim()
-            val ogDesc = extractMetaContent(html, "og:description")
-                ?: extractMetaContent(html, "description")
-
-            val blocked = listOf("log in", "sign in", "join linkedin", "security verification")
-                .any { (ogTitle.orEmpty() + " " + ogDesc.orEmpty()).contains(it, ignoreCase = true) }
-
-            if (blocked || (ogTitle.isNullOrBlank() && ogDesc.isNullOrBlank())) {
-                return SocialSyncResult(
-                    emptyList(),
-                    "${source.displayName} protected this profile behind a login wall. Tip: Share any post from the ${source.displayName} app to Happy Wife, Happy Life or paste it via Quick Import!"
-                )
-            }
-
-            val cleanTitle = decodeHtml(ogTitle.orEmpty()).ifBlank { "${source.displayName} Profile Highlight" }
-            val cleanDesc = decodeHtml(ogDesc.orEmpty()).ifBlank { "Public highlight read from $urlString" }
-            val matched = (profile.matchKeywords().filter {
-                "$cleanTitle $cleanDesc".lowercase().contains(it)
-            } + source.displayName.lowercase()).distinct()
-
-            val insight = ContextInsight(
-                source = source,
-                title = cleanTitle.take(64),
-                summary = cleanDesc.take(320),
-                dateLabel = SimpleDateFormat("MMM d, yyyy", Locale.getDefault()).format(Date()),
-                matchedKeywords = matched
-            )
-            SocialSyncResult(
-                insights = listOf(insight),
-                statusMessage = "Read public ${source.displayName} profile highlight for ${profile.firstName.ifBlank { "your partner" }}!"
-            )
-        } catch (e: Exception) {
-            SocialSyncResult(
-                emptyList(),
-                "Couldn't fetch ${source.displayName} URL (${e.localizedMessage ?: "blocked"}). Use Quick Import or Share from the ${source.displayName} app!"
-            )
         }
+
+        // Instead of failing with a "blocked" error, launch the In-App Authenticated WebView Reader
+        return SocialSyncResult(
+            insights = emptyList(),
+            statusMessage = "${source.displayName} requires an authenticated browser session for private profiles — opened In-App ${source.displayName} Reader!",
+            openInteractiveWebReader = true,
+            resolvedUrl = readerUrl
+        )
     }
 
     private fun extractMetaContent(html: String, property: String): String? {
@@ -282,6 +395,7 @@ object SocialContextAnalyzer {
         .replace("&amp;", "&")
         .replace("&quot;", "\"")
         .replace("&#39;", "'")
+        .replace("&#x27;", "'")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace(Regex("\\s+"), " ")
@@ -295,35 +409,5 @@ object SocialContextAnalyzer {
         } else {
             prefix + trimmed.removePrefix("@").removePrefix("/")
         }
-    }
-
-    private fun detectTopicTitle(text: String, source: InsightSource): String {
-        val lower = text.lowercase()
-        return when {
-            listOf("promot", "new role", "new job", "excited to announce", "started a new position").any { lower.contains(it) } ->
-                "Career Milestone & Big News"
-            listOf("launch", "shipped", "project", "deadline", "presentation", "keynote").any { lower.contains(it) } ->
-                "Big Work Project Win"
-            listOf("travel", "vacation", "flight", "beach", "mountain", "cabin", "trip").any { lower.contains(it) } ->
-                "Travel & Getaway Inspiration"
-            listOf("coffee", "dinner", "brunch", "restaurant", "recipe", "baking", "food").any { lower.contains(it) } ->
-                "Foodie Moment"
-            listOf("flower", "garden", "market", "sunset", "walk", "hike").any { lower.contains(it) } ->
-                "Little Joys & Outdoors"
-            listOf("tired", "busy week", "long day", "exhausted", "monday").any { lower.contains(it) } ->
-                "Busy Week Needs Extra Love"
-            source == InsightSource.LINKEDIN -> "LinkedIn Update"
-            source == InsightSource.FACEBOOK -> "Facebook Highlight"
-            else -> "Personal Memory Note"
-        }
-    }
-
-    private fun extractTopicKeywords(text: String): List<String> {
-        val lower = text.lowercase()
-        val dictionary = listOf(
-            "work", "launch", "promotion", "travel", "beach", "coffee",
-            "dinner", "flowers", "family", "weekend", "sunset", "birthday", "anniversary"
-        )
-        return dictionary.filter { lower.contains(it) }
     }
 }

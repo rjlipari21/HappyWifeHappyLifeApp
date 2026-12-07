@@ -33,10 +33,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
+import com.example.happywifehappylifeapp.data.model.InsightSource
 import com.example.happywifehappylifeapp.ui.screens.HomeScreen
 import com.example.happywifehappylifeapp.ui.screens.MemoriesScreen
 import com.example.happywifehappylifeapp.ui.screens.ProfileScreen
 import com.example.happywifehappylifeapp.ui.screens.ScheduleScreen
+import com.example.happywifehappylifeapp.ui.screens.SocialWebReaderDialog
 
 private enum class AppTab(val label: String, val icon: ImageVector) {
     CRAFT("Craft", Icons.Default.AutoAwesome),
@@ -56,8 +58,10 @@ fun HappyWifeApp(
     val activeDraft by viewModel.activeDraft.collectAsState()
     val isBusy by viewModel.isBusy.collectAsState()
     val banner by viewModel.statusBanner.collectAsState()
+    val webReaderRequest by viewModel.webReaderRequest.collectAsState()
 
     var currentTab by remember { mutableStateOf(AppTab.CRAFT) }
+    var pendingScreenshotSource by remember { mutableStateOf(InsightSource.FACEBOOK) }
     val snackbarHostState = remember { SnackbarHostState() }
 
     var hasNotificationPermission by remember {
@@ -102,10 +106,18 @@ fun HappyWifeApp(
     }
 
     val googlePhotosPickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 15)
+        contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 10)
     ) { uris ->
         if (uris.isNotEmpty()) {
             viewModel.importPickedPhotos(uris)
+        }
+    }
+
+    val socialScreenshotPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.importSocialScreenshot(uri, pendingScreenshotSource)
         }
     }
 
@@ -201,9 +213,16 @@ fun HappyWifeApp(
                         }
                     },
                     onSyncGooglePhotosCloud = viewModel::syncGooglePhotosCloud,
-                    onSyncFacebook = viewModel::syncFacebook,
-                    onSyncLinkedIn = viewModel::syncLinkedIn,
+                    onOpenFacebookReader = viewModel::syncFacebook,
+                    onOpenLinkedInReader = viewModel::syncLinkedIn,
+                    onPickSocialScreenshot = { source ->
+                        pendingScreenshotSource = source
+                        socialScreenshotPickerLauncher.launch(
+                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                        )
+                    },
                     onAddManualInsight = viewModel::addManualInsight,
+                    onReanalyzeInsight = viewModel::reanalyzeInsightWithAi,
                     onTogglePin = viewModel::togglePinInsight,
                     onDeleteInsight = viewModel::deleteInsight,
                     onCraftFromSource = { source ->
@@ -237,10 +256,24 @@ fun HappyWifeApp(
                 AppTab.PROFILE -> ProfileScreen(
                     profile = state.profile,
                     settings = state.settings,
+                    isBusy = isBusy,
                     onSave = viewModel::saveProfileAndSettings,
+                    onTestGeminiKey = viewModel::testGeminiApiKey,
                     onLoadSampleDemo = viewModel::loadSampleDemo
                 )
             }
         }
+    }
+
+    val activeWebReader = webReaderRequest
+    if (activeWebReader != null) {
+        SocialWebReaderDialog(
+            source = activeWebReader.source,
+            initialUrl = activeWebReader.url,
+            onDismiss = viewModel::closeWebReader,
+            onCapturedPageText = { text, src ->
+                viewModel.ingestSharedSocialText(text, src)
+            }
+        )
     }
 }

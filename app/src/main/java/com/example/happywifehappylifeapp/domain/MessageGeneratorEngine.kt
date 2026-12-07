@@ -1,5 +1,6 @@
 package com.example.happywifehappylifeapp.domain
 
+import android.content.Context
 import com.example.happywifehappylifeapp.data.model.ContextInsight
 import com.example.happywifehappylifeapp.data.model.GeneratedMessage
 import com.example.happywifehappylifeapp.data.model.InsightSource
@@ -9,23 +10,14 @@ import com.example.happywifehappylifeapp.data.model.MessageTone
 import com.example.happywifehappylifeapp.data.model.SpouseProfile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
-import java.net.HttpURLConnection
-import java.net.URL
 import java.time.LocalDate
 import java.time.LocalTime
 import kotlin.random.Random
 
 object MessageGeneratorEngine {
-
-    private val json = Json { ignoreUnknownKeys = true }
 
     suspend fun generateMessage(
         profile: SpouseProfile,
@@ -35,7 +27,8 @@ object MessageGeneratorEngine {
         preferredSource: InsightSource? = null,
         previousMessages: List<GeneratedMessage> = emptyList(),
         scheduleId: String? = null,
-        geminiApiKey: String = ""
+        geminiApiKey: String = "",
+        appContext: Context? = null
     ): GeneratedMessage {
         val selectedPhotoInsight = if (includeMatchedPhoto) {
             pickBestPhotoInsight(insights)
@@ -60,27 +53,43 @@ object MessageGeneratorEngine {
             profile = profile
         )
 
+        val aiInsightSummary = buildAiUnderstandingSummary(
+            photoInsight = selectedPhotoInsight,
+            contextInsight = selectedContextInsight
+        )
+
         val recentBodies = previousMessages.take(15).map { it.body.trim().lowercase() }.toSet()
 
-        val body = if (geminiApiKey.isNotBlank()) {
-            tryGeminiGeneration(
+        var generatedBy = if (selectedPhotoInsight?.aiAnalyzedBy != null || selectedContextInsight?.aiAnalyzedBy != null) {
+            "On-Device ML Kit Vision + Context AI"
+        } else {
+            "On-Device Context Engine"
+        }
+
+        val geminiBody = if (geminiApiKey.isNotBlank()) {
+            tryGeminiMultimodalDraft(
+                appContext = appContext,
                 apiKey = geminiApiKey.trim(),
                 profile = profile,
                 photoInsight = selectedPhotoInsight,
                 contextInsight = selectedContextInsight,
                 tone = tone,
                 specialOccasion = specialOccasion,
-                recentMessages = previousMessages.take(5).map { it.body }
-            ) ?: craftLocalContextualMessage(
-                profile = profile,
-                photoInsight = selectedPhotoInsight,
-                contextInsight = selectedContextInsight,
-                tone = tone,
-                specialOccasion = specialOccasion,
-                recentBodies = recentBodies
+                recentMessages = previousMessages.take(6).map { it.body }
             )
         } else {
-            craftLocalContextualMessage(
+            null
+        }
+
+        val body = if (geminiBody != null) {
+            generatedBy = if (selectedPhotoInsight?.photoUri != null && appContext != null) {
+                "Gemini 2.5 Flash Multimodal Vision"
+            } else {
+                "Gemini 2.5 Flash AI"
+            }
+            geminiBody
+        } else {
+            craftAiInformedLocalMessage(
                 profile = profile,
                 photoInsight = selectedPhotoInsight,
                 contextInsight = selectedContextInsight,
@@ -99,8 +108,28 @@ object MessageGeneratorEngine {
             attachedPhotoUri = selectedPhotoInsight?.photoUri,
             linkedInsightIds = linkedIds,
             tone = tone,
-            status = if (scheduleId != null) MessageStatus.SCHEDULED_READY else MessageStatus.DRAFT
+            status = if (scheduleId != null) MessageStatus.SCHEDULED_READY else MessageStatus.DRAFT,
+            aiInsightUsed = aiInsightSummary,
+            generatedBy = generatedBy
         )
+    }
+
+    private fun buildAiUnderstandingSummary(
+        photoInsight: ContextInsight?,
+        contextInsight: ContextInsight?
+    ): String? {
+        val parts = buildList {
+            if (photoInsight != null) {
+                val visual = photoInsight.aiContextSummary
+                    ?: photoInsight.detectedLabels.takeIf { it.isNotEmpty() }?.let { "Detected in photo: ${it.joinToString(", ")}" }
+                if (!visual.isNullOrBlank()) add("Photo AI: $visual")
+            }
+            if (contextInsight != null && contextInsight.id != photoInsight?.id) {
+                val postAi = contextInsight.aiContextSummary ?: contextInsight.summary
+                if (postAi.isNotBlank()) add("${contextInsight.source.displayName} AI: $postAi")
+            }
+        }
+        return parts.joinToString(" • ").takeIf { it.isNotBlank() }
     }
 
     private fun pickBestPhotoInsight(insights: List<ContextInsight>): ContextInsight? {
@@ -111,7 +140,7 @@ object MessageGeneratorEngine {
         }
         val minUsed = photoCandidates.minOf { it.usedCount }
         val pool = photoCandidates.filter { it.usedCount <= minUsed + 1 }
-        return pool.sortedByDescending { if (it.isPinned) 1 else 0 }
+        return pool.sortedByDescending { (if (it.isPinned) 2 else 0) + (if (it.aiContextSummary != null) 1 else 0) }
             .take(4)
             .randomOrNull()
     }
@@ -134,9 +163,9 @@ object MessageGeneratorEngine {
 
         val minUsed = sourceFiltered.minOf { it.usedCount }
         val freshPool = sourceFiltered.filter { it.usedCount <= minUsed + 1 }
-        return freshPool.sortedByDescending { (if (it.isPinned) 2 else 0) + (if (it.matchedKeywords.isNotEmpty()) 1 else 0) }
-            .take(4)
-            .randomOrNull()
+        return freshPool.sortedByDescending {
+            (if (it.isPinned) 2 else 0) + (if (!it.aiContextSummary.isNullOrBlank()) 1 else 0)
+        }.take(4).randomOrNull()
     }
 
     private fun detectUpcomingSpecialDate(profile: SpouseProfile): String? {
@@ -178,21 +207,18 @@ object MessageGeneratorEngine {
         }
         if (photoInsight != null && photoInsight.id != contextInsight?.id) {
             val photoDetail = listOfNotNull(
-                "Attached photo",
-                photoInsight.locationLabel ?: photoInsight.dateLabel.takeIf { it.isNotBlank() }
+                "Photo Vision",
+                photoInsight.title.takeIf { it.isNotBlank() } ?: photoInsight.locationLabel
             ).joinToString(" · ")
             parts += photoDetail
         }
         if (parts.isEmpty()) {
             parts += "Tailored to ${profile.loveLanguage.displayName}"
-            if (profile.favoriteThings.isNotEmpty()) {
-                parts += "Favorite: ${profile.favoriteThings.first()}"
-            }
         }
         return parts.joinToString(" + ")
     }
 
-    private fun craftLocalContextualMessage(
+    private fun craftAiInformedLocalMessage(
         profile: SpouseProfile,
         photoInsight: ContextInsight?,
         contextInsight: ContextInsight?,
@@ -206,54 +232,58 @@ object MessageGeneratorEngine {
 
         val candidates = mutableListOf<String>()
 
-        // 1. Special occasion priority
         if (specialOccasion != null) {
             candidates += "Happy special day, $petName! Thinking about $specialOccasion makes me realize all over again how lucky I am to do life with you. Can't wait to celebrate you properly!"
         }
 
-        // 2. Photo throwback contextualization
+        // Photo Vision-aware candidates (uses ML Kit / Gemini visual scene details!)
         if (photoInsight != null) {
             val whereWhen = listOfNotNull(
                 photoInsight.locationLabel?.let { "in $it" },
                 photoInsight.dateLabel.takeIf { it.isNotBlank() && !it.equals("Selected photo", ignoreCase = true) }?.let { "from $it" }
-            ).joinToString(" ").ifBlank { "of us" }
+            ).joinToString(" ")
 
-            candidates += listOf(
-                "$timeGreeting $petName! This photo $whereWhen just popped up and immediately made me smile. I still love that memory with you so much.",
-                "Hey $petName — stumbled across this picture $whereWhen and had to send it your way. You still give me the exact same butterflies.",
-                "Just a random throwback $whereWhen, $petName. Looking at this reminded me that every single favorite moment of mine has you in it."
-            )
+            val visualDetail = extractNaturalVisualDetail(photoInsight)
+
+            if (visualDetail != null) {
+                candidates += listOf(
+                    "$timeGreeting $petName! Looking at this photo${if (whereWhen.isNotBlank()) " $whereWhen" else ""} — especially $visualDetail — immediately put the biggest smile on my face. Still one of my favorite memories with you.",
+                    "Hey $petName, this picture${if (whereWhen.isNotBlank()) " $whereWhen" else ""} popped up and seeing $visualDetail brought back the best feelings. Let's make more moments just like this soon!",
+                    "Sending you a little throwback${if (whereWhen.isNotBlank()) " $whereWhen" else ""}, $petName. Something about $visualDetail reminded me how happy life is whenever I'm right next to you."
+                )
+            } else {
+                val fallbackWhere = whereWhen.ifBlank { "of us" }
+                candidates += listOf(
+                    "$timeGreeting $petName! This photo $fallbackWhere just popped up and immediately made me smile. I still love that memory with you so much.",
+                    "Hey $petName — stumbled across this picture $fallbackWhere and had to send it your way. You still give me the exact same butterflies."
+                )
+            }
         }
 
-        // 3. LinkedIn / Work milestone contextualization
-        if (contextInsight?.source == InsightSource.LINKEDIN) {
-            val snippet = shortenInsightHook(contextInsight)
-            candidates += listOf(
-                "Hey $petName, I just wanted to pause and tell you how wildly proud of you I am — especially with $snippet. You work so hard and make it look effortless.",
-                "$timeGreeting $petName! Seeing how much heart you put into $snippet reminds me why I admire you so much. Dinner or your favorite treat is on me soon!",
-                "Quick reminder in the middle of your week, $petName: you are crushing it with $snippet, and I'm always your #1 fan."
-            )
+        // Facebook / LinkedIn AI-understood post candidates
+        if (contextInsight != null && contextInsight.source in setOf(InsightSource.FACEBOOK, InsightSource.LINKEDIN, InsightSource.MANUAL_NOTE)) {
+            val postFocus = extractPostConversationHook(contextInsight)
+            when (contextInsight.source) {
+                InsightSource.LINKEDIN -> {
+                    candidates += listOf(
+                        "Hey $petName, I was thinking about $postFocus and just wanted to tell you how genuinely proud of you I am. You put so much heart into what you do.",
+                        "$timeGreeting $petName! Seeing $postFocus reminded me why I admire your drive so much. Let me treat you tonight to celebrate!"
+                    )
+                }
+                InsightSource.FACEBOOK -> {
+                    candidates += listOf(
+                        "Hey $petName! Loved seeing what you shared about $postFocus — it totally made me smile today. Let's plan something fun around that together soon!",
+                        "$timeGreeting $petName! Thinking about $postFocus made me appreciate all the joy and warmth you bring into our life every single day."
+                    )
+                }
+                else -> {
+                    candidates += "Hey $petName, was just thinking about $postFocus and couldn't help grinning. Thank you for being my favorite person."
+                }
+            }
         }
 
-        // 4. Facebook / Lifestyle highlight contextualization
-        if (contextInsight?.source == InsightSource.FACEBOOK) {
-            val snippet = shortenInsightHook(contextInsight)
-            candidates += listOf(
-                "Hey $petName! Thinking about $snippet put the biggest smile on my face today. Let's plan something fun around that soon — just you and me.",
-                "$timeGreeting $petName! I love how much joy you find in little moments like $snippet. Watching you be happy is honestly my favorite thing.",
-                "Random thought, $petName — after seeing $snippet, I'm officially inspired to spoil you this weekend. What sounds best to you?"
-            )
-        }
-
-        // 5. Personal note / inside joke
-        if (contextInsight?.source == InsightSource.MANUAL_NOTE) {
-            val snippet = shortenInsightHook(contextInsight)
-            candidates += "Hey $petName, was just thinking about $snippet and couldn't help grinning. Thank you for being my favorite person."
-        }
-
-        // 6. Tone + Love Language + Favorites rich pool (always ensures unique variations)
         val favoriteHook = if (!favorite.isNullOrBlank()) {
-            " Also, would bringing home $favorite earn me bonus points later?"
+            " Also, should I surprise you with $favorite soon?"
         } else {
             ""
         }
@@ -266,56 +296,93 @@ object MessageGeneratorEngine {
 
         candidates += when (tone) {
             MessageTone.ROMANTIC -> listOf(
-                "$timeGreeting $petName. Just wanted to interrupt your day to remind you that you are deeply loved, completely appreciated, and still the best part of my every day.",
-                "Hey $petName — no big reason for this text, I just caught myself thinking about how lucky I am to call you mine.$favoriteHook",
-                "If I had to pick my favorite place in the world, $petName, it would always be right next to you. Counting down until I see you later."
+                "$timeGreeting $petName. Just wanted to interrupt your day to remind you that you are deeply loved and still the best part of my every day.",
+                "Hey $petName — caught myself thinking about how lucky I am to call you mine.$favoriteHook"
             )
             MessageTone.PLAYFUL -> listOf(
-                "Quick PSA, $petName: you're unfairly cute and I'm still ridiculously into you. Just thought you should know.$favoriteHook",
-                "Hey $petName! On a scale of 1 to 10, how ready are you for me to steal you away for date night soon?",
-                "Just checking in on my favorite troublemaker, $petName. Hope your day is almost as awesome as you are!$insideJokeHook"
+                "Quick PSA, $petName: you're unfairly cute and I'm still ridiculously into you.$favoriteHook",
+                "Just checking in on my favorite person, $petName. Ready for me to steal you away for a date night soon?$insideJokeHook"
             )
             MessageTone.PROUD_SUPPORTIVE -> listOf(
-                "Hey $petName, I see how much you juggle every single day and I am genuinely in awe of you. Tell me one thing I can take off your plate tonight.",
-                "$timeGreeting $petName! Whatever today throws at you, you've got this — and I've always got your back.$favoriteHook",
-                "Just a little mid-day cheer from your biggest fan, $petName. I love watching you chase your goals and shine."
+                "Hey $petName, I see how much you juggle every day and I'm genuinely in awe of you. Tell me one thing I can take off your plate tonight.",
+                "$timeGreeting $petName! Whatever today throws at you, you've got this — and I've always got your back.$favoriteHook"
             )
             MessageTone.NOSTALGIC_MEMORY -> listOf(
-                "Hey $petName, my mind wandered back to some of our favorite memories together today, and I realized my favorite chapters are all the ones with you.",
-                "Thinking about how far we've come together, $petName. Still can't believe how good life feels with you by my side.$insideJokeHook",
-                "$timeGreeting $petName! Every time I look back at our favorite moments, it just makes me even more excited for all the memories we haven't made yet."
+                "Hey $petName, my mind wandered back to our favorite memories today, and every single favorite chapter of mine has you in it.$insideJokeHook",
+                "$timeGreeting $petName! Looking back at our favorite moments just makes me even more excited for all the memories ahead of us."
             )
             MessageTone.THOUGHTFUL_EVERYDAY -> listOf(
                 loveLanguageLine(profile.loveLanguage, petName, favorite),
-                "$timeGreeting $petName! Hope your day is treating you kindly. Let me know if you need anything — or just a really big hug when we're home.",
-                "Hey $petName, just sending a little warmth your way today. Thank you for everything you do that makes our life so special.$favoriteHook"
+                "$timeGreeting $petName! Sending a little warmth your way today. Thank you for everything you do that makes our life so special.$favoriteHook"
             )
         }
 
         val unseen = candidates.filter { it.trim().lowercase() !in recentBodies }
         val pool = unseen.ifEmpty { candidates }
-
-        // Prefer contextual candidates (first half) when available
-        val contextualCut = pool.take(maxOf(1, pool.size - 2))
-        return contextualCut.random()
+        val prioritized = pool.take(maxOf(1, pool.size - 2))
+        return prioritized.random()
     }
+
+    private fun extractNaturalVisualDetail(photo: ContextInsight): String? {
+        val aiText = photo.aiContextSummary?.trim().orEmpty()
+        if (aiText.startsWith("Visual scene shows ", ignoreCase = true)) {
+            return aiText.removePrefix("Visual scene shows ")
+                .substringBefore('.')
+                .substringBefore(" in ")
+                .substringBefore(" on ")
+                .trim()
+                .takeIf { it.length >= 4 }
+        }
+        if (aiText.isNotBlank() && photo.aiAnalyzedBy?.contains("Gemini") == true) {
+            return aiText.substringBefore('.').trim().decapitalizeFirst().take(95)
+        }
+        val labels = photo.detectedLabels
+        if (labels.isNotEmpty()) {
+            val lower = labels.map { it.lowercase() }
+            return when {
+                lower.any { it.contains("beach") || it.contains("ocean") || it.contains("sea") } -> "our time by the water"
+                lower.any { it.contains("sunset") || it.contains("sky") } -> "that golden-hour sky"
+                lower.any { it.contains("smile") || it.contains("happy") } -> "that gorgeous smile of yours"
+                lower.any { it.contains("food") || it.contains("coffee") || it.contains("restaurant") } -> "our food & drink date"
+                lower.any { it.contains("mountain") || it.contains("forest") || it.contains("hiking") } -> "being outdoors together"
+                lower.any { it.contains("dog") || it.contains("cat") || it.contains("pet") } -> "that sweet pet moment"
+                else -> "the ${labels.take(2).joinToString(" & ").lowercase()}"
+            }
+        }
+        return null
+    }
+
+    private fun extractPostConversationHook(insight: ContextInsight): String {
+        val summary = (insight.summary).trim()
+        val title = insight.title.trim()
+        if (title.isNotBlank() &&
+            !title.equals("Facebook Highlight", ignoreCase = true) &&
+            !title.equals("LinkedIn Update", ignoreCase = true)
+        ) {
+            return "${title.decapitalizeFirst()} (${summary.substringBefore('.').take(85)})"
+        }
+        return summary.substringBefore('.').take(95).ifBlank { "what you shared recently" }
+    }
+
+    private fun String.decapitalizeFirst(): String =
+        replaceFirstChar { if (it.isUpperCase()) it.lowercase() else it.toString() }
 
     private fun loveLanguageLine(language: LoveLanguage, petName: String, favorite: String?): String {
         return when (language) {
             LoveLanguage.WORDS_OF_AFFIRMATION ->
-                "Just wanted to tell you out loud today, $petName: I appreciate your kindness, your laugh, and the way you light up every room you walk into."
+                "Just wanted to tell you out loud today, $petName: I appreciate your kindness, your laugh, and the way you light up every room."
             LoveLanguage.QUALITY_TIME ->
                 "Hey $petName — phones away tonight, just us catching up? I've been missing uninterrupted time with you."
             LoveLanguage.ACTS_OF_SERVICE ->
                 "Hey $petName! Tell me one errand or chore I can handle for you today so you can actually relax later."
             LoveLanguage.RECEIVING_GIFTS ->
                 if (!favorite.isNullOrBlank()) {
-                    "Thinking of you, $petName — I'm tempted to surprise you with $favorite soon just because you deserve it."
+                    "Thinking of you, $petName — tempted to surprise you with $favorite soon just because you deserve it."
                 } else {
-                    "Saw something today that instantly reminded me of you, $petName. Can't wait to spoil you a little soon!"
+                    "Saw something today that instantly reminded me of you, $petName!"
                 }
             LoveLanguage.PHYSICAL_TOUCH ->
-                "Hey $petName, officially reserving a long hug and couch cuddles with you the second we're both home."
+                "Hey $petName, officially reserving a long hug and couch cuddles with you the second we're home."
         }
     }
 
@@ -336,20 +403,13 @@ object MessageGeneratorEngine {
         }
     }
 
-    private fun shortenInsightHook(insight: ContextInsight): String {
-        val cleanTitle = insight.title.trim()
-        if (cleanTitle.isNotBlank() && !cleanTitle.endsWith("Update") && !cleanTitle.endsWith("Highlight")) {
-            return cleanTitle.lowercase().replaceFirstChar { it.lowercase() }
-        }
-        val firstSentence = insight.summary
-            .substringBefore('.')
-            .substringBefore('!')
-            .trim()
-            .take(80)
-        return if (firstSentence.isNotBlank()) "\"$firstSentence\"" else "what you shared recently"
-    }
-
-    private suspend fun tryGeminiGeneration(
+    /**
+     * Multimodal Gemini 2.5 Flash message drafter: passes the actual attached photo bytes (if present)
+     * AND the AI-analyzed Facebook/LinkedIn post context so the LLM truly understands both visual and
+     * social context when composing the text message.
+     */
+    private suspend fun tryGeminiMultimodalDraft(
+        appContext: Context?,
         apiKey: String,
         profile: SpouseProfile,
         photoInsight: ContextInsight?,
@@ -359,68 +419,68 @@ object MessageGeneratorEngine {
         recentMessages: List<String>
     ): String? = withContext(Dispatchers.IO) {
         try {
+            val base64Photo = if (appContext != null && !photoInsight?.photoUri.isNullOrBlank()) {
+                AiContextAnalyzer.encodePhotoBase64(appContext, photoInsight!!.photoUri!!)
+            } else {
+                null
+            }
+
             val prompt = buildString {
-                appendLine("Write ONE short, warm, natural SMS text message (2-3 sentences max, no hashtags, no quotes around the whole message) from a loving partner to ${profile.fullName.ifBlank { "his significant other" }}.")
-                appendLine("Pet names she likes: ${profile.nicknames.joinToString(", ").ifBlank { "Babe" }}")
-                appendLine("Tone: ${tone.displayName} (${tone.description})")
-                appendLine("Love language: ${profile.loveLanguage.displayName}")
+                appendLine("You are helping a loving husband/boyfriend craft ONE authentic, warm, deeply personal SMS text message (2-3 sentences max, no hashtags, no quotation marks wrapping the message) to his partner ${profile.fullName.ifBlank { "" }}.")
+                appendLine("Pet names she loves: ${profile.nicknames.joinToString(", ").ifBlank { "Babe" }}")
+                appendLine("Requested tone: ${tone.displayName} (${tone.description})")
+                appendLine("Her love language: ${profile.loveLanguage.displayName}")
                 if (profile.favoriteThings.isNotEmpty()) {
-                    appendLine("Favorite things: ${profile.favoriteThings.joinToString(", ")}")
+                    appendLine("Her favorite things: ${profile.favoriteThings.joinToString(", ")}")
                 }
                 if (profile.insideJokesAndNotes.isNotBlank()) {
-                    appendLine("Relationship note: ${profile.insideJokesAndNotes}")
+                    appendLine("Relationship memory / inside joke note: ${profile.insideJokesAndNotes}")
                 }
                 if (specialOccasion != null) {
-                    appendLine("Special date context: $specialOccasion")
+                    appendLine("Important occasion: $specialOccasion")
                 }
                 if (contextInsight != null) {
-                    appendLine("Recent ${contextInsight.source.displayName} context: ${contextInsight.title} — ${contextInsight.summary}")
+                    appendLine("Recent ${contextInsight.source.displayName} post/context: ${contextInsight.title} — ${contextInsight.aiContextSummary ?: contextInsight.summary}")
                 }
                 if (photoInsight != null) {
-                    appendLine("An attached throwback photo will accompany this text: ${photoInsight.title} (${photoInsight.dateLabel}${photoInsight.locationLabel?.let { ", $it" }.orEmpty()}). Reference the photo naturally.")
+                    appendLine("This text will include an attached photo (${photoInsight.dateLabel}${photoInsight.locationLabel?.let { ", $it" }.orEmpty()}).")
+                    if (!photoInsight.aiContextSummary.isNullOrBlank()) {
+                        appendLine("Photo visual analysis: ${photoInsight.aiContextSummary}")
+                    }
+                    if (photoInsight.detectedLabels.isNotEmpty()) {
+                        appendLine("Detected visual elements: ${photoInsight.detectedLabels.joinToString(", ")}")
+                    }
+                    if (base64Photo != null) {
+                        appendLine("Look directly at the attached image and naturally mention a specific genuine visual detail or vibe from the photo so the message feels heartfelt and observant.")
+                    }
                 }
                 if (recentMessages.isNotEmpty()) {
-                    appendLine("Make it unique and different from these recent messages:")
+                    appendLine("Ensure the wording and opening feel fresh and distinct from these previous texts:")
                     recentMessages.forEach { appendLine("- $it") }
                 }
             }
 
-            val requestJson = buildJsonObject {
+            val payload = buildJsonObject {
                 put("contents", buildJsonArray {
                     add(buildJsonObject {
                         put("parts", buildJsonArray {
-                            add(JsonObject(mapOf("text" to JsonPrimitive(prompt))))
+                            add(buildJsonObject { put("text", JsonPrimitive(prompt)) })
+                            if (base64Photo != null) {
+                                add(buildJsonObject {
+                                    put("inline_data", buildJsonObject {
+                                        put("mime_type", JsonPrimitive("image/jpeg"))
+                                        put("data", JsonPrimitive(base64Photo))
+                                    })
+                                })
+                            }
                         })
                     })
                 })
             }.toString()
 
-            val endpoint = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$apiKey"
-            val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"
-                doOutput = true
-                setRequestProperty("Content-Type", "application/json")
-                connectTimeout = 10_000
-                readTimeout = 15_000
-            }
-            conn.outputStream.use { it.write(requestJson.toByteArray(Charsets.UTF_8)) }
-
-            val code = conn.responseCode
-            val responseText = if (code in 200..299) {
-                conn.inputStream.bufferedReader().use { it.readText() }
-            } else {
-                ""
-            }
-            conn.disconnect()
-
-            if (responseText.isBlank()) return@withContext null
-            val root = json.parseToJsonElement(responseText).jsonObject
-            root["candidates"]?.jsonArray?.firstOrNull()?.jsonObject
-                ?.get("content")?.jsonObject
-                ?.get("parts")?.jsonArray?.firstOrNull()?.jsonObject
-                ?.get("text")?.jsonPrimitive?.content
-                ?.trim()
+            AiContextAnalyzer.callGeminiEndpoint(apiKey, payload)
                 ?.removeSurrounding("\"")
+                ?.trim()
                 ?.takeIf { it.isNotBlank() }
         } catch (_: Exception) {
             null

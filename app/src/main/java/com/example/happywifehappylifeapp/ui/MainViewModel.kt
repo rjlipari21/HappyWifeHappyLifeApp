@@ -12,9 +12,11 @@ import com.example.happywifehappylifeapp.data.model.ContextInsight
 import com.example.happywifehappylifeapp.data.model.GeneratedMessage
 import com.example.happywifehappylifeapp.data.model.InsightSource
 import com.example.happywifehappylifeapp.data.model.MessageSchedule
+import com.example.happywifehappylifeapp.data.model.MessageStatus
 import com.example.happywifehappylifeapp.data.model.MessageTone
 import com.example.happywifehappylifeapp.data.model.SpouseProfile
 import com.example.happywifehappylifeapp.data.storage.AppRepository
+import com.example.happywifehappylifeapp.domain.AiContextAnalyzer
 import com.example.happywifehappylifeapp.domain.MessageGeneratorEngine
 import com.example.happywifehappylifeapp.messaging.MessageDispatcher
 import com.example.happywifehappylifeapp.worker.NotificationHelper
@@ -29,6 +31,11 @@ import kotlinx.coroutines.launch
 data class UiBanner(
     val message: String,
     val isError: Boolean = false
+)
+
+data class WebReaderRequest(
+    val source: InsightSource,
+    val url: String
 )
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -54,6 +61,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _statusBanner = MutableStateFlow<UiBanner?>(null)
     val statusBanner: StateFlow<UiBanner?> = _statusBanner.asStateFlow()
 
+    private val _webReaderRequest = MutableStateFlow<WebReaderRequest?>(null)
+    val webReaderRequest: StateFlow<WebReaderRequest?> = _webReaderRequest.asStateFlow()
+
     init {
         NotificationHelper.ensureChannel(appContext)
         viewModelScope.launch {
@@ -65,6 +75,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun dismissBanner() {
         _statusBanner.value = null
+    }
+
+    fun closeWebReader() {
+        _webReaderRequest.value = null
+    }
+
+    fun openSocialBrowserReader(source: InsightSource) {
+        val profile = appState.value.profile
+        val url = when (source) {
+            InsightSource.LINKEDIN -> SocialContextAnalyzer.resolveLinkedInUrl(profile)
+            else -> SocialContextAnalyzer.resolveFacebookUrl(profile)
+        }
+        _webReaderRequest.value = WebReaderRequest(source = source, url = url)
     }
 
     fun refreshFromDisk(highlightMessageId: String? = null) {
@@ -113,7 +136,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             repository.saveProfile(profile)
             repository.saveSettings(settings)
             _selectedTone.value = profile.preferredTone
-            _statusBanner.value = UiBanner("Saved ${profile.firstName.ifBlank { "partner" }}'s profile & integrations!")
+            _statusBanner.value = UiBanner("Saved ${profile.firstName.ifBlank { "partner" }}'s profile & AI settings!")
+        }
+    }
+
+    fun testGeminiApiKey(apiKey: String) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            try {
+                val res = AiContextAnalyzer.testGeminiConnection(apiKey)
+                res.onSuccess { msg ->
+                    _statusBanner.value = UiBanner(msg)
+                }.onFailure { err ->
+                    _statusBanner.value = UiBanner("Gemini test failed: ${err.localizedMessage}", isError = true)
+                }
+            } finally {
+                _isBusy.value = false
+            }
         }
     }
 
@@ -139,7 +178,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     includeMatchedPhoto = _includePhoto.value,
                     preferredSource = preferredSource,
                     previousMessages = state.messages,
-                    geminiApiKey = state.settings.geminiApiKey
+                    geminiApiKey = state.settings.geminiApiKey,
+                    appContext = appContext
                 )
                 repository.addMessage(message)
                 repository.markInsightsUsed(message.linkedInsightIds)
@@ -164,7 +204,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             result.onSuccess { info ->
                 repository.markMessageSent(message.id)
                 if (_activeDraft.value?.id == message.id) {
-                    _activeDraft.value = message.copy(status = com.example.happywifehappylifeapp.data.model.MessageStatus.SENT)
+                    _activeDraft.value = message.copy(status = MessageStatus.SENT)
                 }
                 _statusBanner.value = UiBanner(info)
             }.onFailure { err ->
@@ -184,7 +224,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             result.onSuccess { info ->
                 repository.markMessageSent(message.id)
                 if (_activeDraft.value?.id == message.id) {
-                    _activeDraft.value = message.copy(status = com.example.happywifehappylifeapp.data.model.MessageStatus.SENT)
+                    _activeDraft.value = message.copy(status = MessageStatus.SENT)
                 }
                 _statusBanner.value = UiBanner(info)
             }.onFailure { err ->
@@ -202,17 +242,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // --- Photos & Metadata Analysis ---
+    // --- Photos & AI Vision Analysis ---
 
     fun importPickedPhotos(uris: List<Uri>) {
         if (uris.isEmpty()) return
         viewModelScope.launch {
             _isBusy.value = true
             try {
+                val state = appState.value
                 val res = PhotoMetadataAnalyzer.analyzePickedPhotos(
                     context = appContext,
                     uris = uris,
-                    profile = appState.value.profile
+                    profile = state.profile,
+                    geminiApiKey = state.settings.geminiApiKey
                 )
                 repository.addInsights(res.insights)
                 _statusBanner.value = UiBanner(res.statusMessage)
@@ -226,9 +268,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _isBusy.value = true
             try {
+                val state = appState.value
                 val res = PhotoMetadataAnalyzer.scanDevicePhotosMatchingProfile(
                     context = appContext,
-                    profile = appState.value.profile
+                    profile = state.profile,
+                    geminiApiKey = state.settings.geminiApiKey
                 )
                 repository.addInsights(res.insights)
                 _statusBanner.value = UiBanner(res.statusMessage, isError = res.insights.isEmpty() && res.scannedCount == 0)
@@ -244,8 +288,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 val state = appState.value
                 val res = PhotoMetadataAnalyzer.syncGooglePhotosCloudApi(
+                    context = appContext,
                     accessToken = state.settings.googlePhotosAccessToken,
-                    profile = state.profile
+                    profile = state.profile,
+                    geminiApiKey = state.settings.geminiApiKey
                 )
                 repository.addInsights(res.insights)
                 _statusBanner.value = UiBanner(res.statusMessage)
@@ -255,7 +301,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // --- Facebook & LinkedIn Sync + Share Ingestion ---
+    // --- Facebook & LinkedIn Sync, Authenticated Web Reader, & Screenshot OCR/Vision ---
 
     fun syncFacebook() {
         viewModelScope.launch {
@@ -264,9 +310,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val state = appState.value
                 val res = SocialContextAnalyzer.syncFacebook(
                     profile = state.profile,
-                    accessToken = state.settings.facebookAccessToken
+                    accessToken = state.settings.facebookAccessToken,
+                    geminiApiKey = state.settings.geminiApiKey
                 )
                 repository.addInsights(res.insights)
+                if (res.openInteractiveWebReader) {
+                    _webReaderRequest.value = WebReaderRequest(
+                        source = InsightSource.FACEBOOK,
+                        url = res.resolvedUrl ?: SocialContextAnalyzer.resolveFacebookUrl(state.profile)
+                    )
+                }
                 _statusBanner.value = UiBanner(res.statusMessage)
             } finally {
                 _isBusy.value = false
@@ -281,9 +334,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val state = appState.value
                 val res = SocialContextAnalyzer.syncLinkedIn(
                     profile = state.profile,
-                    accessToken = state.settings.linkedinAccessToken
+                    accessToken = state.settings.linkedinAccessToken,
+                    geminiApiKey = state.settings.geminiApiKey
                 )
                 repository.addInsights(res.insights)
+                if (res.openInteractiveWebReader) {
+                    _webReaderRequest.value = WebReaderRequest(
+                        source = InsightSource.LINKEDIN,
+                        url = res.resolvedUrl ?: SocialContextAnalyzer.resolveLinkedInUrl(state.profile)
+                    )
+                }
                 _statusBanner.value = UiBanner(res.statusMessage)
             } finally {
                 _isBusy.value = false
@@ -293,33 +353,108 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun ingestSharedSocialText(rawText: String, source: InsightSource? = null) {
         if (rawText.isBlank()) return
+        _webReaderRequest.value = null
         viewModelScope.launch {
-            val insight = SocialContextAnalyzer.analyzeSharedPost(
-                rawText = rawText,
-                explicitSource = source,
-                profile = appState.value.profile
-            )
-            repository.addInsights(listOf(insight))
-            _statusBanner.value = UiBanner("Saved ${insight.source.displayName} context: \"${insight.title}\"")
+            _isBusy.value = true
+            try {
+                val state = appState.value
+                val insight = SocialContextAnalyzer.analyzeSharedOrCapturedPost(
+                    rawText = rawText,
+                    explicitSource = source,
+                    profile = state.profile,
+                    geminiApiKey = state.settings.geminiApiKey
+                )
+                repository.addInsights(listOf(insight))
+                _statusBanner.value = UiBanner("AI analyzed ${insight.source.displayName}: \"${insight.title}\"")
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    fun importSocialScreenshot(uri: Uri, source: InsightSource) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            try {
+                val state = appState.value
+                val insight = SocialContextAnalyzer.analyzeSocialScreenshotUri(
+                    context = appContext,
+                    uri = uri,
+                    source = source,
+                    profile = state.profile,
+                    geminiApiKey = state.settings.geminiApiKey
+                )
+                repository.addInsights(listOf(insight))
+                _statusBanner.value = UiBanner("AI analyzed ${source.displayName} screenshot: \"${insight.title}\"")
+            } finally {
+                _isBusy.value = false
+            }
         }
     }
 
     fun addManualInsight(title: String, summary: String, source: InsightSource, location: String?) {
         if (summary.isBlank()) return
         viewModelScope.launch {
-            val profile = appState.value.profile
-            val insight = ContextInsight(
-                source = source,
-                title = title.ifBlank { "${source.displayName} Highlight" },
-                summary = summary.trim(),
-                dateLabel = "Just added",
-                locationLabel = location?.trim()?.takeIf { it.isNotBlank() },
-                matchedKeywords = (profile.matchKeywords().filter {
-                    "$title $summary".lowercase().contains(it)
-                } + source.displayName.lowercase()).distinct()
-            )
-            repository.addInsights(listOf(insight))
-            _statusBanner.value = UiBanner("Added ${source.displayName} highlight to memory bank.")
+            _isBusy.value = true
+            try {
+                val state = appState.value
+                val ai = AiContextAnalyzer.analyzeSocialPost(
+                    rawText = if (title.isNotBlank()) "$title: $summary" else summary,
+                    source = source,
+                    profile = state.profile,
+                    geminiApiKey = state.settings.geminiApiKey
+                )
+                val insight = ContextInsight(
+                    source = source,
+                    title = title.trim().ifBlank { ai.title },
+                    summary = ai.summary,
+                    dateLabel = "Just added",
+                    locationLabel = location?.trim()?.takeIf { it.isNotBlank() },
+                    matchedKeywords = ai.tags,
+                    aiContextSummary = ai.aiContextSummary,
+                    detectedLabels = ai.tags,
+                    aiAnalyzedBy = ai.analyzedBy
+                )
+                repository.addInsights(listOf(insight))
+                _statusBanner.value = UiBanner("AI analyzed & saved ${source.displayName} highlight!")
+            } finally {
+                _isBusy.value = false
+            }
+        }
+    }
+
+    fun reanalyzeInsightWithAi(insight: ContextInsight) {
+        viewModelScope.launch {
+            _isBusy.value = true
+            try {
+                val state = appState.value
+                val updated = if (!insight.photoUri.isNullOrBlank()) {
+                    PhotoMetadataAnalyzer.reanalyzeExistingPhoto(
+                        context = appContext,
+                        insight = insight,
+                        profile = state.profile,
+                        geminiApiKey = state.settings.geminiApiKey
+                    )
+                } else {
+                    val ai = AiContextAnalyzer.analyzeSocialPost(
+                        rawText = "${insight.title}. ${insight.summary}",
+                        source = insight.source,
+                        profile = state.profile,
+                        geminiApiKey = state.settings.geminiApiKey
+                    )
+                    insight.copy(
+                        title = ai.title,
+                        summary = ai.summary,
+                        aiContextSummary = ai.aiContextSummary,
+                        detectedLabels = ai.tags,
+                        aiAnalyzedBy = ai.analyzedBy
+                    )
+                }
+                repository.updateInsight(updated)
+                _statusBanner.value = UiBanner("Re-analyzed with ${updated.aiAnalyzedBy ?: "AI"}!")
+            } finally {
+                _isBusy.value = false
+            }
         }
     }
 

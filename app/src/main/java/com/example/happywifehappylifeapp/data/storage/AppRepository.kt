@@ -100,6 +100,14 @@ class AppRepository private constructor(context: Context) {
         }
     }
 
+    suspend fun updateInsight(updatedInsight: ContextInsight) {
+        updateState { current ->
+            current.copy(
+                insights = current.insights.map { if (it.id == updatedInsight.id) updatedInsight else it }
+            )
+        }
+    }
+
     suspend fun togglePinInsight(insightId: String) {
         updateState { current ->
             current.copy(

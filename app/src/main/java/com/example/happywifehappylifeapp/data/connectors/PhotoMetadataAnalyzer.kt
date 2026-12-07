@@ -4,13 +4,13 @@ import android.content.ContentUris
 import android.content.Context
 import android.location.Geocoder
 import android.net.Uri
-import android.os.Build
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import androidx.exifinterface.media.ExifInterface
 import com.example.happywifehappylifeapp.data.model.ContextInsight
 import com.example.happywifehappylifeapp.data.model.InsightSource
 import com.example.happywifehappylifeapp.data.model.SpouseProfile
+import com.example.happywifehappylifeapp.domain.AiContextAnalyzer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -35,14 +35,15 @@ object PhotoMetadataAnalyzer {
     private val json = Json { ignoreUnknownKeys = true }
 
     /**
-     * Analyzes photos selected via the native Android Photo Picker (which includes Google Photos cloud items).
-     * Copies selected photos into app-private imported_photos storage so URIs stay accessible for
-     * scheduled notifications and MMS attachments even after picker URI permission expires.
+     * Analyzes photos selected via the native Android Photo Picker (including Google Photos cloud items).
+     * Runs each selected photo through EXIF extraction + AI Visual Analysis (Gemini 2.5 Flash Vision when
+     * configured, plus On-Device ML Kit Image Labeling & OCR).
      */
     suspend fun analyzePickedPhotos(
         context: Context,
         uris: List<Uri>,
-        profile: SpouseProfile
+        profile: SpouseProfile,
+        geminiApiKey: String = ""
     ): PhotoScanResult = withContext(Dispatchers.IO) {
         val keywords = profile.matchKeywords()
         val insights = mutableListOf<ContextInsight>()
@@ -53,62 +54,90 @@ object PhotoMetadataAnalyzer {
             val exifInfo = extractExifInfo(context, uri)
             val persistedUri = copyUriToLocalCache(context, uri, importedDir) ?: uri.toString()
 
+            val aiAnalysis = AiContextAnalyzer.analyzePhoto(
+                context = context,
+                photoUriString = persistedUri,
+                dateLabel = exifInfo.dateLabel,
+                locationLabel = exifInfo.locationLabel,
+                exifDescription = exifInfo.description,
+                profile = profile,
+                geminiApiKey = geminiApiKey
+            )
+
             val searchableBlob = listOfNotNull(
                 displayName,
                 exifInfo.description,
                 exifInfo.artist,
-                exifInfo.locationLabel
+                exifInfo.locationLabel,
+                aiAnalysis.summary
             ).joinToString(" ").lowercase()
 
-            val matched = keywords.filter { searchableBlob.contains(it) }.ifEmpty {
-                listOf(profile.firstName.ifBlank { "Google Photos" })
-            }
-
-            val title = buildPhotoTitle(exifInfo.locationLabel, exifInfo.dateLabel, displayName)
-            val summary = buildString {
-                append("Photo memory ")
-                if (!exifInfo.dateLabel.isNullOrBlank()) {
-                    append("taken on ${exifInfo.dateLabel} ")
-                }
-                if (!exifInfo.locationLabel.isNullOrBlank()) {
-                    append("near ${exifInfo.locationLabel} ")
-                }
-                if (!exifInfo.description.isNullOrBlank()) {
-                    append("— \"${exifInfo.description}\" ")
-                } else {
-                    append("(${cleanFileName(displayName)}) ")
-                }
-                append("linked to ${profile.firstName.ifBlank { "your partner" }}.")
-            }.trim()
+            val matched = (keywords.filter { searchableBlob.contains(it) } + aiAnalysis.detectedLabels.map { it.lowercase() })
+                .distinct()
+                .ifEmpty { listOf(profile.firstName.ifBlank { "photo" }.lowercase()) }
 
             insights += ContextInsight(
                 source = InsightSource.GOOGLE_PHOTOS,
-                title = title,
-                summary = summary,
+                title = aiAnalysis.title.ifBlank {
+                    buildPhotoTitle(exifInfo.locationLabel, exifInfo.dateLabel, displayName)
+                },
+                summary = aiAnalysis.summary,
                 dateLabel = exifInfo.dateLabel ?: "Selected photo",
                 locationLabel = exifInfo.locationLabel,
-                matchedKeywords = matched,
-                photoUri = persistedUri
+                matchedKeywords = matched.take(5),
+                photoUri = persistedUri,
+                aiContextSummary = aiAnalysis.aiContextSummary,
+                detectedLabels = aiAnalysis.detectedLabels,
+                aiAnalyzedBy = aiAnalysis.analyzedBy
             )
         }
 
         val status = if (insights.isEmpty()) {
             "No photos selected."
         } else {
-            "Imported ${insights.size} photo${if (insights.size == 1) "" else "s"} with EXIF date & location analysis."
+            val engineName = insights.first().aiAnalyzedBy ?: "AI Vision"
+            "Analyzed ${insights.size} photo${if (insights.size == 1) "" else "s"} with $engineName!"
         }
         PhotoScanResult(insights = insights, scannedCount = uris.size, statusMessage = status)
     }
 
     /**
-     * Scans device MediaStore photos (including Google Photos downloaded/synced folders) for filenames,
-     * album/bucket names, relative paths, or EXIF metadata (ImageDescription/UserComment/Artist)
-     * matching the spouse's name, nickname, or configured Google Photos keyword.
+     * Re-runs AI visual analysis on an existing photo memory (for example after adding a Gemini API key).
+     */
+    suspend fun reanalyzeExistingPhoto(
+        context: Context,
+        insight: ContextInsight,
+        profile: SpouseProfile,
+        geminiApiKey: String
+    ): ContextInsight = withContext(Dispatchers.IO) {
+        val uriStr = insight.photoUri ?: return@withContext insight
+        val ai = AiContextAnalyzer.analyzePhoto(
+            context = context,
+            photoUriString = uriStr,
+            dateLabel = insight.dateLabel,
+            locationLabel = insight.locationLabel,
+            exifDescription = null,
+            profile = profile,
+            geminiApiKey = geminiApiKey
+        )
+        insight.copy(
+            title = ai.title.ifBlank { insight.title },
+            summary = ai.summary,
+            aiContextSummary = ai.aiContextSummary,
+            detectedLabels = ai.detectedLabels,
+            aiAnalyzedBy = ai.analyzedBy
+        )
+    }
+
+    /**
+     * Scans device MediaStore photos for filenames, album/bucket names, paths, or EXIF metadata
+     * matching the spouse's name/keywords, then runs AI visual scene analysis on matched photos.
      */
     suspend fun scanDevicePhotosMatchingProfile(
         context: Context,
         profile: SpouseProfile,
-        maxMatches: Int = 25
+        geminiApiKey: String = "",
+        maxMatches: Int = 15
     ): PhotoScanResult = withContext(Dispatchers.IO) {
         val keywords = profile.matchKeywords()
         if (keywords.isEmpty()) {
@@ -163,7 +192,6 @@ object PhotoMetadataAnalyzer {
                     val mediaBlob = "$displayName $bucket $relPath".lowercase()
                     var matchedKeys = keywords.filter { mediaBlob.contains(it) }
 
-                    // Inspect EXIF metadata (description/comment/artist/GPS) for deeper metadata matching
                     val exifInfo = if (matchedKeys.isNotEmpty() || scannedCount <= 60) {
                         extractExifInfo(context, contentUri)
                     } else {
@@ -183,24 +211,31 @@ object PhotoMetadataAnalyzer {
                         val formattedDate = exifInfo.dateLabel ?: formatEpochDate(
                             if (dateTaken > 0L) dateTaken else dateAdded
                         )
-                        val title = buildPhotoTitle(exifInfo.locationLabel, formattedDate, bucket.ifBlank { displayName })
-                        val summary = buildString {
-                            append("Matched metadata (${matchedKeys.joinToString(", ")})")
-                            if (bucket.isNotBlank()) append(" in album '$bucket'")
-                            if (!formattedDate.isNullOrBlank()) append(" from $formattedDate")
-                            if (!exifInfo.locationLabel.isNullOrBlank()) append(" near ${exifInfo.locationLabel}")
-                            if (!exifInfo.description.isNullOrBlank()) append(" — \"${exifInfo.description}\"")
-                            append(".")
-                        }
+                        // Run on-device Vision (and Gemini for top 5 matches to avoid slow batch calls)
+                        val useGemini = geminiApiKey.takeIf { matchedInsights.size < 5 }.orEmpty()
+                        val ai = AiContextAnalyzer.analyzePhoto(
+                            context = context,
+                            photoUriString = contentUri.toString(),
+                            dateLabel = formattedDate,
+                            locationLabel = exifInfo.locationLabel,
+                            exifDescription = exifInfo.description,
+                            profile = profile,
+                            geminiApiKey = useGemini
+                        )
 
                         matchedInsights += ContextInsight(
                             source = InsightSource.GOOGLE_PHOTOS,
-                            title = title,
-                            summary = summary,
+                            title = ai.title.ifBlank {
+                                buildPhotoTitle(exifInfo.locationLabel, formattedDate, bucket.ifBlank { displayName })
+                            },
+                            summary = ai.summary,
                             dateLabel = formattedDate ?: "Device photo",
                             locationLabel = exifInfo.locationLabel,
-                            matchedKeywords = matchedKeys,
-                            photoUri = contentUri.toString()
+                            matchedKeywords = (matchedKeys + ai.detectedLabels.map { it.lowercase() }).distinct().take(5),
+                            photoUri = contentUri.toString(),
+                            aiContextSummary = ai.aiContextSummary,
+                            detectedLabels = ai.detectedLabels,
+                            aiAnalyzedBy = ai.analyzedBy
                         )
                     }
                 }
@@ -209,7 +244,7 @@ object PhotoMetadataAnalyzer {
             return@withContext PhotoScanResult(
                 insights = emptyList(),
                 scannedCount = 0,
-                statusMessage = "Photo permission needed to scan device albums. You can also use 'Pick from Google Photos'."
+                statusMessage = "Photo permission needed to scan device albums. You can also use 'Google Photos' picker."
             )
         } catch (e: Exception) {
             return@withContext PhotoScanResult(
@@ -220,27 +255,25 @@ object PhotoMetadataAnalyzer {
         }
 
         val status = if (matchedInsights.isEmpty()) {
-            "Scanned $scannedCount device photos; none had filename/album/EXIF matching '${keywords.first()}'. Try 'Pick from Google Photos' to select photos directly!"
+            "Scanned $scannedCount device photos; none had metadata matching '${keywords.first()}'. Tap 'Google Photos' to pick & AI-analyze any photo!"
         } else {
-            "Found ${matchedInsights.size} matching photo${if (matchedInsights.size == 1) "" else "s"} out of $scannedCount scanned."
+            "Found & AI-analyzed ${matchedInsights.size} matching photo${if (matchedInsights.size == 1) "" else "s"}."
         }
         PhotoScanResult(matchedInsights, scannedCount, status)
     }
 
-    /**
-     * Queries Google Photos Library API when an OAuth access token is configured,
-     * filtering media items whose description or filename metadata matches the spouse's profile keywords.
-     */
     suspend fun syncGooglePhotosCloudApi(
+        context: Context,
         accessToken: String,
-        profile: SpouseProfile
+        profile: SpouseProfile,
+        geminiApiKey: String = ""
     ): PhotoScanResult = withContext(Dispatchers.IO) {
         val token = accessToken.trim()
         if (token.isEmpty()) {
             return@withContext PhotoScanResult(
                 insights = emptyList(),
                 scannedCount = 0,
-                statusMessage = "No Google Photos OAuth token set. Use 'Pick from Google Photos' (works with no token!) or add an OAuth token in Profile > Integrations."
+                statusMessage = "No Google Photos OAuth token set. Tap 'Google Photos' picker (works without a token!)."
             )
         }
         val keywords = profile.matchKeywords()
@@ -271,7 +304,7 @@ object PhotoMetadataAnalyzer {
                 return@withContext PhotoScanResult(
                     insights = emptyList(),
                     scannedCount = 0,
-                    statusMessage = "Google Photos API returned HTTP $code. Check that your OAuth token is valid & has photoslibrary.readonly scope."
+                    statusMessage = "Google Photos API returned HTTP $code. Check token permissions."
                 )
             }
 
@@ -291,17 +324,29 @@ object PhotoMetadataAnalyzer {
                 val hits = keywords.filter { blob.contains(it) }
                 if (hits.isNotEmpty()) {
                     val dateLabel = creationTime.take(10).ifBlank { "Google Photos" }
+                    val photoUrl = baseUrl?.let { "$it=w1080" }
+                    val ai = if (photoUrl != null && matched.size < 4) {
+                        AiContextAnalyzer.analyzePhoto(
+                            context = context,
+                            photoUriString = photoUrl,
+                            dateLabel = dateLabel,
+                            locationLabel = null,
+                            exifDescription = description.ifBlank { null },
+                            profile = profile,
+                            geminiApiKey = geminiApiKey
+                        )
+                    } else null
+
                     matched += ContextInsight(
                         source = InsightSource.GOOGLE_PHOTOS,
-                        title = description.ifBlank { cleanFileName(filename) }.take(48),
-                        summary = buildString {
-                            append("Google Photos cloud item matching ${hits.joinToString(", ")}")
-                            if (description.isNotBlank()) append(": \"$description\"")
-                            if (dateLabel.isNotBlank()) append(" ($dateLabel)")
-                        },
+                        title = ai?.title ?: description.ifBlank { cleanFileName(filename) }.take(48),
+                        summary = ai?.summary ?: "Google Photos cloud item matching ${hits.joinToString(", ")}",
                         dateLabel = dateLabel,
-                        matchedKeywords = hits,
-                        photoUri = baseUrl?.let { "$it=w1080" }
+                        matchedKeywords = (hits + ai?.detectedLabels.orEmpty().map { it.lowercase() }).distinct(),
+                        photoUri = photoUrl,
+                        aiContextSummary = ai?.aiContextSummary,
+                        detectedLabels = ai?.detectedLabels.orEmpty(),
+                        aiAnalyzedBy = ai?.analyzedBy
                     )
                 }
             }
@@ -310,9 +355,9 @@ object PhotoMetadataAnalyzer {
                 insights = matched,
                 scannedCount = mediaItems.size,
                 statusMessage = if (matched.isNotEmpty()) {
-                    "Synced ${matched.size} Google Photos matching ${profile.firstName} (from ${mediaItems.size} recent items)."
+                    "Synced & AI-analyzed ${matched.size} Google Photos matching ${profile.firstName}."
                 } else {
-                    "Checked ${mediaItems.size} Google Photos cloud items; none had descriptions/filenames matching ${keywords.first()}."
+                    "Checked ${mediaItems.size} Google Photos items; none matched '${keywords.first()}'."
                 }
             )
         } catch (e: Exception) {
@@ -378,31 +423,22 @@ object PhotoMetadataAnalyzer {
         return SimpleDateFormat("MMM d, yyyy", Locale.getDefault()).format(Date(millis))
     }
 
-    @Suppress("DEPRECATION")
     private fun reverseGeocodeCity(context: Context, lat: Double, lng: Double): String? {
         if (!Geocoder.isPresent()) return null
         return try {
             val geocoder = Geocoder(context, Locale.getDefault())
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                var resolved: String? = null
-                val latch = java.util.concurrent.CountDownLatch(1)
-                geocoder.getFromLocation(lat, lng, 1) { addresses ->
-                    val addr = addresses.firstOrNull()
-                    resolved = listOfNotNull(addr?.locality ?: addr?.subAdminArea, addr?.adminArea)
-                        .distinct()
-                        .joinToString(", ")
-                        .takeIf { it.isNotBlank() }
-                    latch.countDown()
-                }
-                latch.await(2, java.util.concurrent.TimeUnit.SECONDS)
-                resolved
-            } else {
-                val addr = geocoder.getFromLocation(lat, lng, 1)?.firstOrNull()
-                listOfNotNull(addr?.locality ?: addr?.subAdminArea, addr?.adminArea)
+            var resolved: String? = null
+            val latch = java.util.concurrent.CountDownLatch(1)
+            geocoder.getFromLocation(lat, lng, 1) { addresses ->
+                val addr = addresses.firstOrNull()
+                resolved = listOfNotNull(addr?.locality ?: addr?.subAdminArea, addr?.adminArea)
                     .distinct()
                     .joinToString(", ")
                     .takeIf { it.isNotBlank() }
+                latch.countDown()
             }
+            latch.await(2, java.util.concurrent.TimeUnit.SECONDS)
+            resolved
         } catch (_: Exception) {
             null
         }
